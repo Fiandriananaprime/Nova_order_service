@@ -47,6 +47,7 @@ class OrderStatusTransitionPolicyTest {
                 null,
                 null,
                 null,
+                null,
                 mock(PlatformTransactionManager.class)
         );
         CheckoutRequest request = new CheckoutRequest(

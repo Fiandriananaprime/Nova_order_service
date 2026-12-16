@@ -24,7 +24,11 @@ class InternalServiceAuthInterceptorTest {
 
         interceptor.interceptCall(call, new Metadata(), next);
 
-        verify(call).close(eq(Status.UNAUTHENTICATED.withDescription("Internal service authentication required")), any(Metadata.class));
+        verify(call).close(
+                argThat(status -> status.getCode() == Status.Code.UNAUTHENTICATED
+                        && "Internal service authentication required".equals(status.getDescription())),
+                any(Metadata.class)
+        );
         verifyNoInteractions(next);
     }
 

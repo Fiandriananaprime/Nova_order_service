@@ -245,8 +245,14 @@ public class OrderService {
         int updated = jdbc.update("""
                 UPDATE orders
                 SET payment_status = CAST(? AS payment_status), updated_at = NOW()
-                WHERE id = ? AND buyer_id = ? AND payment_status = 'pending'
-                """, target.name(), update.orderId(), update.buyerId());
+                WHERE id = ? AND buyer_id = ? AND (
+                    payment_status = 'pending'
+                    OR (payment_status = 'paid'
+                        AND CAST(? AS payment_status) IN ('refunded', 'partially_refunded'))
+                    OR (payment_status = 'partially_refunded'
+                        AND CAST(? AS payment_status) = 'refunded')
+                )
+                """, target.name(), update.orderId(), update.buyerId(), target.name(), target.name());
         if (updated == 1) {
             return;
         }

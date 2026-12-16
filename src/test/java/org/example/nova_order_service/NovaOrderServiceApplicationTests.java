@@ -9,7 +9,8 @@ import org.springframework.boot.test.context.SpringBootTest;
         "spring.datasource.password=",
         "spring.datasource.driver-class-name=org.h2.Driver",
         "spring.jpa.hibernate.ddl-auto=none",
-        "spring.flyway.enabled=false"
+        "spring.flyway.enabled=false",
+        "internal.service.token=test-internal-service-token-with-more-than-32-characters"
 })
 class NovaOrderServiceApplicationTests {
 

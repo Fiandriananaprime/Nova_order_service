@@ -19,11 +19,10 @@ public class PaymentServiceClient {
     private final String internalToken;
 
     public PaymentServiceClient(
-            RestClient.Builder builder,
             @Value("${payment.service.url:}") String baseUrl,
             @Value("${internal.service.token:}") String internalToken
     ) {
-        this.restClient = builder.build();
+        this.restClient = RestClient.builder().build();
         this.baseUrl = baseUrl == null ? "" : baseUrl.replaceAll("/+$", "");
         this.internalToken = internalToken == null ? "" : internalToken;
     }

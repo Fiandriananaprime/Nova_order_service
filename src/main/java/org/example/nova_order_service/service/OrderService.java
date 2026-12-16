@@ -395,6 +395,15 @@ public class OrderService {
     }
 
     @Transactional(readOnly = true)
+    public OrderPageResponse adminStoreOrders(String role, UUID storeId, int page, int limit) {
+        requireAdmin(role);
+        validatePage(page, limit);
+        ListFilter filter = new ListFilter("1 = 1", new ArrayList<>());
+        addOrderItemFilter(filter, "si.store_id = ?", storeId);
+        return listOrders(filter, page, limit, "o.created_at DESC");
+    }
+
+    @Transactional(readOnly = true)
     public OrderResponse adminOrder(String role, UUID orderId) {
         requireAdmin(role);
         return readOrder(orderId);
@@ -464,7 +473,15 @@ public class OrderService {
         if (nextStatus != OrderStatus.confirmed || order.deliveryMethod() == DeliveryMethod.pickup) {
             return;
         }
-        deliveryClient.register(orderId, order.buyerId());
+        List<UUID> storeIds = jdbc.query(
+                "SELECT DISTINCT seller_id FROM order_items WHERE order_id = ?",
+                (rs, row) -> rs.getObject("seller_id", UUID.class),
+                orderId
+        );
+        if (storeIds.size() != 1) {
+            throw conflict("A shippable order must belong to exactly one seller before delivery registration.");
+        }
+        deliveryClient.register(orderId, order.buyerId(), storeIds.get(0));
     }
 
     @Transactional

@@ -29,10 +29,13 @@ public class DeliveryServiceClient {
         return !deliveryServiceUrl.isBlank() && !internalToken.isBlank();
     }
 
-    public void register(UUID orderId, UUID buyerId) {
-        if (!isConfigured()) return;
+    public void register(UUID orderId, UUID buyerId, UUID storeId) {
+        if (!isConfigured()) {
+            throw new IllegalStateException("Delivery service URL and internal token must be configured.");
+        }
         try {
-            byte[] body = ("{\"buyerId\":\"" + buyerId + "\"}").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            byte[] body = ("{\"buyerId\":\"" + buyerId + "\",\"storeId\":\"" + storeId + "\"}")
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8);
             HttpRequest request = HttpRequest.newBuilder()
                     .uri(URI.create(deliveryServiceUrl + "/internal/orders/" + orderId + "/register"))
                     .timeout(Duration.ofSeconds(10))
@@ -53,6 +56,6 @@ public class DeliveryServiceClient {
         }
     }
 
-    public record Registration(UUID buyerId) {
+    public record Registration(UUID buyerId, UUID storeId) {
     }
 }

@@ -112,6 +112,16 @@ public class CheckoutController {
         );
     }
 
+    @GetMapping("/admin/stores/{storeId}/orders")
+    public OrderPageResponse adminStoreOrders(
+            @RequestHeader("x-user-role") String role,
+            @PathVariable("storeId") UUID storeId,
+            @RequestParam(defaultValue = "1") int page,
+            @RequestParam(defaultValue = "20") int limit
+    ) {
+        return orderService.adminStoreOrders(role, storeId, page, limit);
+    }
+
     @GetMapping("/admin/orders/{id}")
     public OrderResponse adminOrder(
             @RequestHeader("x-user-role") String role,

@@ -34,7 +34,9 @@ public class BuyerDetailsGrpcServer {
                         new InternalServiceAuthInterceptor(internalToken)
                 ));
 
-        if (environment.acceptsProfiles(Profiles.of("prod"))) {
+        boolean production = environment.acceptsProfiles(Profiles.of("prod"))
+                || "production".equalsIgnoreCase(environment.getProperty("NODE_ENV", ""));
+        if (production) {
             if (tlsCertificate == null || tlsCertificate.isBlank()
                     || tlsPrivateKey == null || tlsPrivateKey.isBlank()) {
                 throw new IllegalStateException(

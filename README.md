@@ -1,1 +1,7 @@
 Order management microservice for NovaMarket, responsible for creating, processing, tracking, and managing customer orders. Built with Spring Boot, Spring Data JPA, PostgreSQL, Flyway, RabbitMQ, Bean Validation, and Actuator, with JUnit and Mockito for testing
+
+## Order API
+
+The service implements checkout and buyer, seller, and administrator order reads and status updates. It trusts only the gateway-forwarded `x-user-id` and `x-user-role` headers for identity and role checks. Checkout splits cart contents into one order per seller, snapshots product details, checks current product stock, and removes cart items in the same database transaction. An optional UUID `Idempotency-Key` can be reused for a retry; when omitted, the service derives a key from the buyer, cart revision, and request.
+
+Checkout currently accepts cash on delivery only. The order and payment services do not yet have an authenticated order-payment contract connecting checkout to the MVola, Orange Money, or Stripe provider clients, so electronic checkout fails closed with `503` rather than reporting a false payment success. The product gRPC contract exposes stock reads but no reservation/decrement operation, so the checkout stock check cannot prevent concurrent purchases from overselling. Saved `addressId` lookup and delivery-fee calculation also require contracts owned by other services; delivery orders therefore require `newAddress`, and the current delivery fee is zero.

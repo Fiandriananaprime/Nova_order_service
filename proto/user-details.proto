@@ -1,0 +1,20 @@
+syntax = "proto3";
+
+package userdetails;
+
+option java_multiple_files = true;
+option java_package = "com.novamarket.grpc.userdetails";
+
+service BuyerDetailsService {
+  rpc GetBuyerDetails(GetUserDetailsRequest) returns (BuyerDetails);
+}
+
+message GetUserDetailsRequest {
+  string user_id = 1;
+}
+
+message BuyerDetails {
+  int32 order_count = 1;
+  double total_spent = 2;
+  repeated string prefered_categories = 3;
+}

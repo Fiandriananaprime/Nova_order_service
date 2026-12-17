@@ -1,7 +1,9 @@
 package org.example.nova_order_service.client;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
@@ -14,15 +16,26 @@ import static org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE;
 
 @Component
 public class PaymentServiceClient {
+    private static final int DEFAULT_CONNECT_TIMEOUT_MS = 5_000;
+    private static final int DEFAULT_READ_TIMEOUT_MS = 10_000;
+
     private final RestClient restClient;
     private final String baseUrl;
     private final String internalToken;
 
+    @Autowired
     public PaymentServiceClient(
             @Value("${payment.service.url:}") String baseUrl,
             @Value("${internal.service.token:}") String internalToken
     ) {
-        this.restClient = RestClient.builder().build();
+        this(baseUrl, internalToken, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_READ_TIMEOUT_MS);
+    }
+
+    PaymentServiceClient(String baseUrl, String internalToken, int connectTimeoutMs, int readTimeoutMs) {
+        SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
+        requestFactory.setConnectTimeout(connectTimeoutMs);
+        requestFactory.setReadTimeout(readTimeoutMs);
+        this.restClient = RestClient.builder().requestFactory(requestFactory).build();
         this.baseUrl = baseUrl == null ? "" : baseUrl.replaceAll("/+$", "");
         this.internalToken = internalToken == null ? "" : internalToken;
     }

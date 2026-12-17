@@ -8,7 +8,13 @@ import org.example.nova_order_service.client.PaymentServiceClient.PaymentInitiat
 import org.example.nova_order_service.client.PaymentServiceClient.PaymentInitiationResponse;
 import org.example.nova_order_service.client.ProductGrpcClient;
 import org.example.nova_order_service.client.DeliveryServiceClient;
+import org.example.nova_order_service.client.ProductInventoryClient;
+import org.example.nova_order_service.client.StoreServiceClient;
 import org.example.nova_order_service.dto.*;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.example.nova_order_service.repository.CartRepository;
 import org.springframework.dao.EmptyResultDataAccessException;
 import org.springframework.http.HttpStatus;
@@ -30,11 +36,15 @@ import java.util.stream.Collectors;
 
 @Service
 public class OrderService {
+    private static final Logger log = LoggerFactory.getLogger(OrderService.class);
+
     private final JdbcTemplate jdbc;
     private final CartRepository cartRepository;
     private final ProductGrpcClient productClient;
     private final PaymentServiceClient paymentClient;
     private final DeliveryServiceClient deliveryClient;
+    private final ProductInventoryClient inventoryClient;
+    private final StoreServiceClient storeClient;
     private final TransactionTemplate transactionTemplate;
 
     public OrderService(
@@ -45,11 +55,27 @@ public class OrderService {
             DeliveryServiceClient deliveryClient,
             PlatformTransactionManager transactionManager
     ) {
+        this(jdbc, cartRepository, productClient, paymentClient, deliveryClient, transactionManager, null, null);
+    }
+
+    @Autowired
+    public OrderService(
+            JdbcTemplate jdbc,
+            CartRepository cartRepository,
+            ProductGrpcClient productClient,
+            PaymentServiceClient paymentClient,
+            DeliveryServiceClient deliveryClient,
+            PlatformTransactionManager transactionManager,
+            ProductInventoryClient inventoryClient,
+            StoreServiceClient storeClient
+    ) {
         this.jdbc = jdbc;
         this.cartRepository = cartRepository;
         this.productClient = productClient;
         this.paymentClient = paymentClient;
         this.deliveryClient = deliveryClient;
+        this.inventoryClient = inventoryClient;
+        this.storeClient = storeClient;
         this.transactionTemplate = new TransactionTemplate(transactionManager);
     }
 
@@ -114,8 +140,17 @@ public class OrderService {
             paymentClient.validateConfiguration();
         }
 
-        List<UUID> orderIds = transactionTemplate.execute(status ->
-                createCheckoutOrders(buyerId, requestedIdempotencyKey, request));
+        ReservationTracker reservationTracker = new ReservationTracker();
+        List<UUID> orderIds;
+        try {
+            orderIds = transactionTemplate.execute(status ->
+                    createCheckoutOrders(buyerId, requestedIdempotencyKey, request, reservationTracker));
+        } catch (RuntimeException exception) {
+            for (UUID reservedOrderId : reservationTracker.reservedOrderIds()) {
+                releaseReservationQuietly(reservedOrderId);
+            }
+            throw exception;
+        }
         if (orderIds == null) {
             throw new IllegalStateException("Checkout transaction returned no order result.");
         }
@@ -131,7 +166,8 @@ public class OrderService {
     private List<UUID> createCheckoutOrders(
             UUID buyerId,
             UUID requestedIdempotencyKey,
-            CheckoutRequest request
+            CheckoutRequest request,
+            ReservationTracker reservationTracker
     ) {
         UUID cartId = lockCart(buyerId);
         Cart cart = cartRepository.findCartByBuyerId(buyerId)
@@ -185,7 +221,16 @@ public class OrderService {
 
         List<UUID> orderIds = new ArrayList<>();
         for (List<CheckoutLine> lines : sellerLines.values()) {
-            orderIds.add(createOrder(buyerId, request, lines));
+            UUID orderId = createOrder(buyerId, request, lines);
+            orderIds.add(orderId);
+            if (inventoryClient != null) {
+                Map<UUID, Integer> requestedItems = new LinkedHashMap<>();
+                for (CheckoutLine line : lines) {
+                    requestedItems.merge(line.productId(), line.qty(), Integer::sum);
+                }
+                inventoryClient.reserve(orderId, requestedItems);
+                reservationTracker.reservedOrderIds().add(orderId);
+            }
         }
 
         jdbc.update(
@@ -203,6 +248,16 @@ public class OrderService {
         OrderResponse order = readOrder(orderId);
         if (order.sellers().size() != 1) {
             throw new IllegalStateException("A checkout order must belong to exactly one seller.");
+        }
+        if (order.paymentStatus() == PaymentStatus.failed && inventoryClient != null) {
+            Map<UUID, Integer> requestedItems = new LinkedHashMap<>();
+            for (OrderResponse.OrderItemResponse item : order.items()) {
+                if (item.productId() == null) continue;
+                requestedItems.merge(item.productId(), item.qty(), Integer::sum);
+            }
+            if (!requestedItems.isEmpty()) {
+                inventoryClient.reserve(orderId, requestedItems);
+            }
         }
         PaymentInitiationResponse result = paymentClient.initiate(
                 orderId,
@@ -246,14 +301,24 @@ public class OrderService {
                 UPDATE orders
                 SET payment_status = CAST(? AS payment_status), updated_at = NOW()
                 WHERE id = ? AND buyer_id = ? AND (
-                    payment_status = 'pending'
+                    (payment_status = 'pending'
+                        AND status <> 'cancelled'
+                        AND CAST(? AS payment_status) IN ('paid', 'failed'))
+                    OR (payment_status = 'failed'
+                        AND status <> 'cancelled'
+                        AND CAST(? AS payment_status) IN ('pending', 'paid'))
                     OR (payment_status = 'paid'
+                        AND status <> 'cancelled'
                         AND CAST(? AS payment_status) IN ('refunded', 'partially_refunded'))
                     OR (payment_status = 'partially_refunded'
                         AND CAST(? AS payment_status) = 'refunded')
                 )
-                """, target.name(), update.orderId(), update.buyerId(), target.name(), target.name());
+                """, target.name(), update.orderId(), update.buyerId(), target.name(), target.name(), target.name(),
+                target.name(), target.name());
         if (updated == 1) {
+            if (target == PaymentStatus.failed) {
+                releaseReservationQuietly(update.orderId());
+            }
             return;
         }
 
@@ -268,8 +333,30 @@ public class OrderService {
         } catch (EmptyResultDataAccessException exception) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Order not found.");
         }
-        if (current == target || target == PaymentStatus.pending && current != PaymentStatus.pending) {
+        if (current == target) {
+            if (target == PaymentStatus.failed) {
+                releaseReservationQuietly(update.orderId());
+            }
             return;
+        }
+        if (target == PaymentStatus.pending && current != PaymentStatus.pending) {
+            return;
+        }
+        if (target == PaymentStatus.paid || target == PaymentStatus.partially_refunded) {
+            OrderStatus currentStatus;
+            try {
+                currentStatus = jdbc.queryForObject(
+                        "SELECT status::text FROM orders WHERE id = ? AND buyer_id = ?",
+                        (rs, row) -> OrderStatus.valueOf(rs.getString(1)),
+                        update.orderId(),
+                        update.buyerId()
+                );
+            } catch (EmptyResultDataAccessException exception) {
+                throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Order not found.");
+            }
+            if (currentStatus == OrderStatus.cancelled) {
+                throw conflict("Cancelled orders cannot be marked as paid; refund the payment instead.");
+            }
         }
         throw conflict("Order payment already has a different final status.");
     }
@@ -303,6 +390,10 @@ public class OrderService {
                 || order.paymentStatus() == PaymentStatus.partially_refunded) {
             throw conflict("Paid orders must be refunded through the payment service before cancellation.");
         }
+        if (order.paymentMethod() != OrderPaymentMethod.cod
+                && order.paymentStatus() == PaymentStatus.pending) {
+            throw conflict("Orders with pending electronic payment cannot be cancelled until payment fails or is refunded.");
+        }
         String reason = request == null ? null : request.cancelReason();
         updateStatus(order, OrderStatus.cancelled, reason, null, buyerId);
         return readOrder(orderId);
@@ -321,9 +412,10 @@ public class OrderService {
     ) {
         requireRole(role, "seller");
         validatePage(page, limit);
+        SellerScope sellerScope = resolveSellerScope(sellerId);
         ListFilter filter = new ListFilter(
-                "EXISTS (SELECT 1 FROM order_items si WHERE si.order_id = o.id AND si.seller_id = ?)",
-                new ArrayList<>(List.of(sellerId))
+                sellerScope.condition(),
+                new ArrayList<>(List.of(sellerScope.storeId()))
         );
         addOrderItemFilter(filter, "si.store_id = ?", storeId);
         addFilter(filter, "o.buyer_id = ?", customerId);
@@ -335,15 +427,15 @@ public class OrderService {
     @Transactional(readOnly = true)
     public OrderResponse sellerOrder(UUID sellerId, String role, UUID orderId) {
         requireRole(role, "seller");
-        return readScopedOrder(orderId,
-                "EXISTS (SELECT 1 FROM order_items si WHERE si.order_id = o.id AND si.seller_id = ?)", sellerId);
+        SellerScope sellerScope = resolveSellerScope(sellerId);
+        return readScopedOrder(orderId, sellerScope.condition(), sellerScope.storeId());
     }
 
     @Transactional
     public OrderResponse updateSellerOrder(UUID sellerId, String role, UUID orderId, SellerOrderUpdate request) {
         requireRole(role, "seller");
-        OrderHead order = lockScopedOrderHead(orderId,
-                "EXISTS (SELECT 1 FROM order_items si WHERE si.order_id = o.id AND si.seller_id = ?)", sellerId);
+        SellerScope sellerScope = resolveSellerScope(sellerId);
+        OrderHead order = lockScopedOrderHead(orderId, sellerScope.condition(), sellerScope.storeId());
         if (request == null || (request.status() == null && request.tracking() == null)) {
             throw badRequest("At least one order update field is required.");
         }
@@ -351,8 +443,9 @@ public class OrderService {
         if (request.status() != null && !OrderStatusTransitionPolicy.canTransition(order.status(), nextStatus)) {
             throw conflict("The requested order transition is not allowed.");
         }
+        OrderStatus previousStatus = order.status();
         updateStatus(order, nextStatus, null, request.tracking(), sellerId);
-        registerDeliveryIfConfirmed(orderId, order, nextStatus);
+        registerDeliveryIfConfirmed(orderId, order, previousStatus, nextStatus);
         return readOrder(orderId);
     }
 
@@ -425,8 +518,9 @@ public class OrderService {
         if (!OrderStatusTransitionPolicy.canTransition(order.status(), request.status())) {
             throw conflict("The requested order transition is not allowed.");
         }
+        OrderStatus previousStatus = order.status();
         updateStatus(order, request.status(), null, request.tracking(), actorId);
-        registerDeliveryIfConfirmed(orderId, order, request.status());
+        registerDeliveryIfConfirmed(orderId, order, previousStatus, request.status());
         return readOrder(orderId);
     }
 
@@ -475,8 +569,12 @@ public class OrderService {
         return orderId;
     }
 
-    private void registerDeliveryIfConfirmed(UUID orderId, OrderHead order, OrderStatus nextStatus) {
-        if (nextStatus != OrderStatus.confirmed || order.deliveryMethod() == DeliveryMethod.pickup) {
+    private void registerDeliveryIfConfirmed(
+            UUID orderId, OrderHead order, OrderStatus previousStatus, OrderStatus nextStatus
+    ) {
+        if (previousStatus == OrderStatus.confirmed
+                || nextStatus != OrderStatus.confirmed
+                || order.deliveryMethod() == DeliveryMethod.pickup) {
             return;
         }
         List<UUID> storeIds = jdbc.query(
@@ -487,7 +585,104 @@ public class OrderService {
         if (storeIds.size() != 1) {
             throw conflict("A shippable order must belong to exactly one seller before delivery registration.");
         }
-        deliveryClient.register(orderId, order.buyerId(), storeIds.get(0));
+        UUID storeId = storeIds.get(0);
+        jdbc.update("""
+                INSERT INTO delivery_registration_outbox (order_id, buyer_id, store_id)
+                VALUES (?, ?, ?)
+                ON CONFLICT (order_id) DO NOTHING
+                """, orderId, order.buyerId(), storeId);
+        if (deliveryClient != null) {
+            try {
+                deliveryClient.register(orderId, order.buyerId(), storeId);
+                markDeliveryRegistrationDelivered(orderId);
+            } catch (RuntimeException exception) {
+                markDeliveryRegistrationFailed(orderId, exception);
+                log.warn("Delivery registration for order {} deferred for retry", orderId, exception);
+            }
+        }
+    }
+
+    @Scheduled(
+            fixedDelayString = "${delivery.registration.retry-delay-ms:5000}",
+            initialDelayString = "${delivery.registration.retry-initial-delay-ms:5000}"
+    )
+    public void retryPendingDeliveryRegistrations() {
+        if (deliveryClient == null || !deliveryClient.isConfigured()) {
+            return;
+        }
+        List<PendingDeliveryRegistration> pending;
+        try {
+            pending = jdbc.query("""
+                    SELECT order_id, buyer_id, store_id
+                    FROM delivery_registration_outbox
+                    WHERE delivered_at IS NULL
+                    ORDER BY created_at
+                    LIMIT 50
+                    """,
+                    (rs, row) -> new PendingDeliveryRegistration(
+                            rs.getObject("order_id", UUID.class),
+                            rs.getObject("buyer_id", UUID.class),
+                            rs.getObject("store_id", UUID.class)
+                    )
+            );
+        } catch (RuntimeException exception) {
+            log.warn("Could not read pending delivery registrations", exception);
+            return;
+        }
+        for (PendingDeliveryRegistration registration : pending) {
+            try {
+                deliveryClient.register(
+                        registration.orderId(),
+                        registration.buyerId(),
+                        registration.storeId()
+                );
+                markDeliveryRegistrationDelivered(registration.orderId());
+            } catch (RuntimeException exception) {
+                markDeliveryRegistrationFailed(registration.orderId(), exception);
+                log.warn("Delivery registration retry failed for order {}", registration.orderId(), exception);
+            }
+        }
+    }
+
+    private void markDeliveryRegistrationDelivered(UUID orderId) {
+        jdbc.update("""
+                UPDATE delivery_registration_outbox
+                SET delivered_at = NOW(), last_error = NULL, attempts = attempts + 1
+                WHERE order_id = ?
+                """, orderId);
+    }
+
+    private void markDeliveryRegistrationFailed(UUID orderId, RuntimeException exception) {
+        String error = exception.getMessage() == null ? exception.getClass().getSimpleName() : exception.getMessage();
+        if (error.length() > 1000) error = error.substring(0, 1000);
+        jdbc.update("""
+                UPDATE delivery_registration_outbox
+                SET attempts = attempts + 1, last_error = ?
+                WHERE order_id = ?
+                """, error, orderId);
+    }
+
+    private SellerScope resolveSellerScope(UUID sellerId) {
+        if (storeClient == null) {
+            return new SellerScope(
+                    sellerId,
+                    "EXISTS (SELECT 1 FROM order_items si WHERE si.order_id = o.id AND si.seller_id = ?)"
+            );
+        }
+        UUID storeId = storeClient.resolveStoreId(sellerId);
+        return new SellerScope(
+                storeId,
+                "EXISTS (SELECT 1 FROM order_items si WHERE si.order_id = o.id AND si.store_id = ?)"
+        );
+    }
+
+    private void releaseReservationQuietly(UUID orderId) {
+        if (inventoryClient == null || orderId == null) return;
+        try {
+            inventoryClient.release(orderId);
+        } catch (RuntimeException exception) {
+            log.warn("Could not release inventory reservation for order {}", orderId, exception);
+        }
     }
 
     @Transactional
@@ -528,6 +723,11 @@ public class OrderService {
                 || order.paymentStatus() == PaymentStatus.partially_refunded)) {
             throw conflict("Paid orders must be refunded through the payment service before cancellation.");
         }
+        if (next == OrderStatus.cancelled
+                && order.paymentMethod() != OrderPaymentMethod.cod
+                && order.paymentStatus() == PaymentStatus.pending) {
+            throw conflict("Orders with pending electronic payment cannot be cancelled until payment fails or is refunded.");
+        }
         if (cancelReason != null && cancelReason.length() > 1000) {
             throw badRequest("cancelReason must be at most 1000 characters.");
         }
@@ -542,6 +742,12 @@ public class OrderService {
                 INSERT INTO order_status_history (order_id, old_status, new_status, actor_id, tracking)
                 VALUES (?, CAST(? AS order_status), CAST(? AS order_status), ?, ?)
                 """, order.id(), order.status().name(), next.name(), actorId, tracking);
+        if (next == OrderStatus.cancelled && order.status() != OrderStatus.cancelled) {
+            releaseReservationQuietly(order.id());
+        }
+        if (next == OrderStatus.confirmed && order.status() != OrderStatus.confirmed && inventoryClient != null) {
+            inventoryClient.confirm(order.id());
+        }
     }
 
     private OrderPageResponse listOrders(ListFilter filter, int page, int limit, String orderBy) {
@@ -917,6 +1123,20 @@ public class OrderService {
     }
 
     private record IdempotentCheckout(String requestHash, String orderIds) {
+    }
+
+    private record SellerScope(UUID storeId, String condition) {
+    }
+
+    private record PendingDeliveryRegistration(UUID orderId, UUID buyerId, UUID storeId) {
+    }
+
+    private static final class ReservationTracker {
+        private final List<UUID> reservedOrderIds = new ArrayList<>();
+
+        private List<UUID> reservedOrderIds() {
+            return reservedOrderIds;
+        }
     }
 
     private static final class ListFilter {

@@ -70,3 +70,8 @@ The service is intended to be private behind the API Gateway. It trusts identity
 ## CI
 
 GitHub Actions runs Maven verification and tests. Use Java 17 and keep database/test configuration isolated from production.
+
+## Shared gRPC contracts
+
+- The `.proto` files in `proto/` are synchronized from canonical `nova_grpc/proto` (version `0.6.1`); do not diverge from the shared contract.
+- Verify with `./mvnw -q test`.

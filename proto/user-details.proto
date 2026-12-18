@@ -9,6 +9,15 @@ service BuyerDetailsService {
   rpc GetBuyerDetails(GetUserDetailsRequest) returns (BuyerDetails);
 }
 
+service SellerDetailsService {
+  rpc GetSellerDetails(GetUserDetailsRequest) returns (SellerDetails);
+  rpc VerifyStoreOwnership(VerifyStoreOwnershipRequest) returns (VerifyStoreOwnershipResponse);
+}
+
+service DeliveryDetailsService {
+  rpc GetDeliveryDetails(GetUserDetailsRequest) returns (DeliveryDetails);
+}
+
 message GetUserDetailsRequest {
   string user_id = 1;
 }
@@ -17,4 +26,36 @@ message BuyerDetails {
   int32 order_count = 1;
   double total_spent = 2;
   repeated string prefered_categories = 3;
+}
+
+message SellerDetails {
+  repeated SellerStoreDetail stores = 1;
+}
+
+message SellerStoreDetail {
+  string store_name = 1;
+  string store_description = 2;
+  int32 product_count = 3;
+  double total_sales = 4;
+  double rating = 5;
+  int32 total_reviews = 6;
+  string created_at = 7;
+}
+
+message VerifyStoreOwnershipRequest {
+  string user_id = 1;
+  string store_id = 2;
+}
+
+message VerifyStoreOwnershipResponse {
+  bool owned = 1;
+}
+
+message DeliveryDetails {
+  string delivery_zone = 1;
+  int32 total_deliveries = 2;
+  int32 successful_deliveries = 3;
+  int32 failed_deliveries = 4;
+  double rating = 5;
+  int32 total_reviews = 6;
 }
